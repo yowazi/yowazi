@@ -361,3 +361,10 @@ describe('tokenize', () => {
     expect(charWidth('𠀀')).toBe(2); // U+20000 CJK Extension B
   });
 });
+
+describe('tokenize - control characters', () => {
+  it('keeps newlines and tabs as their own tokens', () => {
+    expect([...tokenize('é\nb\tc')].map(t => t.text)).toEqual(['é', '\n', 'b', '\t', 'c']);
+    expect([...tokenize('ab\ncd')].map(t => t.text)).toEqual(['a', 'b', '\n', 'c', 'd']);
+  });
+});

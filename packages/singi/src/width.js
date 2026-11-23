@@ -210,7 +210,9 @@ function* clusters(text) {
   // Attach zero-width code points (combining marks, variation selectors) to their base
   let current = '';
   for (const cp of text) {
-    if (current && codePointWidth(cp.codePointAt(0) ?? 0) === 0) {
+    const code = cp.codePointAt(0) ?? 0;
+    // Control characters (newline, tab, ...) are zero width but never combine
+    if (current && code >= 0xa0 && codePointWidth(code) === 0) {
       current += cp;
     } else {
       if (current) yield current;
