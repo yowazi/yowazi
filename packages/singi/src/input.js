@@ -375,12 +375,13 @@ function decodeModifier(modifierCode) {
  * @private
  * @param {Uint8Array} buffer
  * @param {number} startIndex
- * @returns {{ values: number[], endIndex: number } | null}
+ * @returns {{ values: number[], endIndex: number, privateMarker: string } | null}
  */
 function collectCSIParams(buffer, startIndex) {
   let i = startIndex;
   const params = [];
   let paramStr = '';
+  let privateMarker = '';
 
   while (i < buffer.length) {
     const byte = buffer[i];
@@ -393,8 +394,15 @@ function collectCSIParams(buffer, startIndex) {
       params.push(paramStr ? parseInt(paramStr, 10) : 0);
       paramStr = '';
       i++;
+    } else if (byte === 0x3a) {
+      // Colon: sub-parameter separator (e.g. kitty keyboard); not used here
+      i++;
+    } else if (byte >= 0x3c && byte <= 0x3f) {
+      // Private parameter prefix (<, =, >, ?), e.g. SGR mouse ESC[<...M
+      privateMarker = String.fromCharCode(byte);
+      i++;
     } else if (byte >= 0x20 && byte <= 0x2f) {
-      // Intermediate bytes (?, <, etc.)
+      // Intermediate bytes
       i++;
     } else {
       // Final byte
@@ -408,7 +416,7 @@ function collectCSIParams(buffer, startIndex) {
 
   if (paramStr) params.push(parseInt(paramStr, 10));
 
-  return { values: params, endIndex: i };
+  return { values: params, endIndex: i, privateMarker };
 }
 
 /**
@@ -426,7 +434,7 @@ function decodeCSI(buffer, startIndex) {
     return null; // Incomplete sequence
   }
 
-  const { values, endIndex } = params;
+  const { values, endIndex, privateMarker } = params;
   const finalByte = buffer[endIndex];
   const consumed = endIndex - startIndex + 1;
 
@@ -470,8 +478,9 @@ function decodeCSI(buffer, startIndex) {
     }
   }
 
-  // SGR mouse event (ESC[<btn;x;yM)
-  if (finalByte === BYTE.CSI_FINAL_MOUSE && values.length >= 3) {
+  // SGR mouse event (ESC[<btn;x;yM press/motion, ESC[<btn;x;ym release)
+  const isSgrRelease = privateMarker === '<' && finalByte === 0x6d;
+  if ((finalByte === BYTE.CSI_FINAL_MOUSE || isSgrRelease) && values.length >= 3) {
     const btn = values[0];
     const x = values[1] - 1; // Convert 1-indexed to 0-indexed
     const y = values[2] - 1;
@@ -486,7 +495,7 @@ function decodeCSI(buffer, startIndex) {
     } else {
       const button = btn & 0x03;
       buttonName = button === 0 ? 'left' : button === 1 ? 'middle' : button === 2 ? 'right' : 'unknown';
-      action = btn & 0x40 ? 'move' : btn & 0x20 ? 'release' : 'press';
+      action = isSgrRelease ? 'release' : btn & 0x20 ? 'move' : 'press';
     }
 
     return [

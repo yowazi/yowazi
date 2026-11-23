@@ -310,13 +310,7 @@ describe('createKeyDecoder - Mouse Events (SGR format)', () => {
     const events = decoder.push(Buffer.from(bytes));
 
     // Should decode to mouse event
-    expect(events.length).toBeGreaterThan(0);
-    const event = events[0];
-    if (event?.type === 'mouse') {
-      expect(event.button).toBe('left');
-      expect(event.x).toBe(9); // 0-indexed
-      expect(event.y).toBe(4);
-    }
+    expect(events).toEqual([{ type: 'mouse', button: 'left', action: 'press', x: 9, y: 4 }]);
   });
 
   it('supports SGR scroll wheel events', () => {
@@ -326,11 +320,30 @@ describe('createKeyDecoder - Mouse Events (SGR format)', () => {
     const bytes = [0x1b, 0x5b, 0x3c, 0x36, 0x34, 0x3b, 0x35, 0x3b, 0x35, 0x4d];
     const events = decoder.push(Buffer.from(bytes));
 
-    expect(events.length).toBeGreaterThan(0);
-    const event = events[0];
-    if (event?.type === 'mouse') {
-      expect(event.button).toBe('scroll');
-    }
+    expect(events).toEqual([{ type: 'mouse', button: 'scroll', action: 'up', x: 4, y: 4 }]);
+  });
+
+  it('decodes scroll down', () => {
+    const decoder = createKeyDecoder();
+    expect(decoder.push(Buffer.from('\x1b[<65;3;7M'))).toEqual([
+      { type: 'mouse', button: 'scroll', action: 'down', x: 2, y: 6 },
+    ]);
+  });
+
+  it('decodes release (lowercase m) and motion with a button held', () => {
+    const decoder = createKeyDecoder();
+    expect(decoder.push(Buffer.from('\x1b[<0;1;1m'))).toEqual([
+      { type: 'mouse', button: 'left', action: 'release', x: 0, y: 0 },
+    ]);
+    expect(decoder.push(Buffer.from('\x1b[<32;2;2M'))).toEqual([
+      { type: 'mouse', button: 'left', action: 'move', x: 1, y: 1 },
+    ]);
+  });
+
+  it('decodes several events in one chunk', () => {
+    const decoder = createKeyDecoder();
+    const events = decoder.push(Buffer.from('\x1b[<65;1;1M\x1b[<65;1;1Mj'));
+    expect(events.map(e => e.type === 'mouse' ? e.action : e.key)).toEqual(['down', 'down', 'j']);
   });
 });
 
