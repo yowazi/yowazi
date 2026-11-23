@@ -1,6 +1,6 @@
 // @ts-check
 import { describe, it, expect } from 'bun:test';
-import { charWidth, stringWidth, sliceWidth, padWidth, truncateWidth } from './width.js';
+import { tokenize, charWidth, stringWidth, sliceWidth, padWidth, truncateWidth } from './width.js';
 
 describe('charWidth', () => {
   it('returns 0 for control characters', () => {
@@ -286,5 +286,78 @@ describe('charWidth - Box Drawing Characters', () => {
   it('correctly measures box drawing border width', () => {
     const border = '╭────────────────╮';
     expect(stringWidth(border)).toBe(18);
+  });
+});
+
+describe('kitty image placeholders', () => {
+  const P = '\u{10EEEE}';
+  const row0 = '̅';
+  const col1 = '̍';
+  const col2 = '̎';
+  const line = '\x1b[38;2;0;0;1m' + P + row0 + row0 + P + row0 + col1 + P + row0 + col2 + '\x1b[39m';
+
+  it('measures U+10EEEE as one column', () => {
+    expect(charWidth(P)).toBe(1);
+    expect(charWidth(P + row0 + col1)).toBe(1);
+  });
+
+  it('measures a placeholder line by its cell count', () => {
+    expect(stringWidth(line)).toBe(3);
+  });
+
+  it('keeps row/column diacritics attached when slicing', () => {
+    const sliced = sliceWidth(line, 2);
+    expect(sliced).toBe('\x1b[38;2;0;0;1m' + P + row0 + row0 + P + row0 + col1 + '\x1b[39m');
+  });
+
+  it('treats the kitty diacritics as zero width', () => {
+    // A sample from kitty's rowcolumn-diacritics list across several blocks
+    for (const cp of [0x0305, 0x0483, 0x0592, 0x0610, 0x0951, 0x135d, 0x1dc0, 0x20d0, 0xfe20, 0x1d185]) {
+      expect(charWidth(String.fromCodePoint(cp))).toBe(0);
+    }
+  });
+});
+
+describe('tokenize', () => {
+  it('splits escapes from grapheme clusters', () => {
+    const tokens = [...tokenize('\x1b[1mé\x1b[22m')];
+    expect(tokens).toEqual([
+      { type: 'escape', text: '\x1b[1m', width: 0 },
+      { type: 'char', text: 'é', width: 1 },
+      { type: 'escape', text: '\x1b[22m', width: 0 },
+    ]);
+  });
+
+  it('recognises OSC 8 hyperlinks as escapes', () => {
+    const link = '\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\';
+    expect(stringWidth(link)).toBe(4);
+    expect([...tokenize(link)].filter(t => t.type === 'escape').length).toBe(2);
+  });
+
+  it('recognises kitty APC graphics commands as escapes', () => {
+    const apc = '\x1b_Ga=T,f=100;iVBORw0KGgo=\x1b\\';
+    expect([...tokenize(apc)]).toEqual([{ type: 'escape', text: apc, width: 0 }]);
+  });
+
+  it('keeps a tmux passthrough sequence whole', () => {
+    const wrapped = '\x1bPtmux;\x1b\x1b_Ga=T;AAAA\x1b\x1b\\\x1b\\';
+    expect([...tokenize(wrapped + 'x')].map(t => t.text)).toEqual([wrapped, 'x']);
+  });
+
+  it('recognises private-mode CSI sequences', () => {
+    expect(stringWidth('\x1b[?25lhi\x1b[?25h')).toBe(2);
+  });
+
+  it('never splits a surrogate pair in styled text', () => {
+    expect(sliceWidth('\x1b[1m👋👋\x1b[22m', 3)).toBe('\x1b[1m👋\x1b[22m');
+  });
+
+  it('measures emoji ZWJ sequences as one wide cluster', () => {
+    expect(stringWidth('👨‍👩‍👧')).toBe(2);
+  });
+
+  it('measures astral characters that are not emoji as one column', () => {
+    expect(charWidth('𝐀')).toBe(1); // U+1D400 mathematical bold A
+    expect(charWidth('𠀀')).toBe(2); // U+20000 CJK Extension B
   });
 });

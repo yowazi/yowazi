@@ -4,6 +4,8 @@
  * ANSI escape sequence primatives and low-level terminal control.
  */
 
+import { tokenize } from './width.js';
+
 /** Control Sequence Introducer prefix: ESC [ */
 export const CSI = '\x1b[';
 
@@ -244,8 +246,9 @@ export function noStrike() {
  * @returns {string}
  */
 export function stripAnsi(str) {
-  return str.replace(
-    /(?:\x1b\[[\d;]*[a-zA-Z]|\x1b\].*?(?:\x1b\\|\x07)|\x1b[PX^_].*?\x1b\\|\x1b[@-_])/g,
-    ''
-  )
+  let result = '';
+  for (const token of tokenize(str)) {
+    if (token.type === 'char') result += token.text;
+  }
+  return result;
 }

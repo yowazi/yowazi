@@ -51,22 +51,6 @@ const COMMON_CHARACTERS = {
 const widthCache = new Map();
 
 /**
- * Get full Unicode code point from a string (handles surrogate pairs).
- * @param {string} str
- * @returns {number}
- */
-function getCodePoint(str) {
-  const code = str.charCodeAt(0);
-  // Handle surrogate pairs (emoji and characters beyond BMP)
-  if (code >= 0xd800 && code <= 0xdbff && str.length > 1) {
-    const hi = code;
-    const lo = str.charCodeAt(1);
-    return ((hi - 0xd800) * 0x400) + (lo - 0xdc00) + 0x10000;
-  }
-  return code;
-}
-
-/**
  * Measure character width synchronously in a TTY.
  * Creates a subprocess that queries cursor position before and after
  * writing the character to determine actual terminal width.
@@ -129,66 +113,170 @@ function getCachedWidth(code) {
 // Initialize cache on module load
 initializeWidthCache();
 
+// ============================================================
+// Tokenizing
+// ============================================================
+
+/**
+ * Terminal escape sequences, matched at the current position (sticky):
+ * - CSI: `ESC [ params intermediates final` (SGR colours, cursor movement, ...)
+ * - OSC: `ESC ] ... BEL|ST` (hyperlinks, titles, clipboard)
+ * - DCS/SOS/PM/APC: `ESC P|X|^|_ ... ST` (kitty graphics, tmux passthrough).
+ *   Inside the body an ESC may only appear doubled, which is how tmux passthrough
+ *   escapes wrapped sequences, so the first lone `ESC \` ends it.
+ * - Two-byte and nF escapes: `ESC 7`, `ESC (B`, ...
+ */
+const ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_](?:[^\x1b]|\x1b\x1b)*\x1b\\|[ -/]*[0-~])/y;
+
+/** Printable ASCII only: one column per character, no clusters to find. */
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+
+/** Code points that join visible characters into one cluster. */
+const NEEDS_SEGMENTER = /[\u200d\u{1f1e6}-\u{1f1ff}]/u;
+
+/** @type {Intl.Segmenter | null} */
+const graphemes = typeof Intl !== 'undefined' && 'Segmenter' in Intl
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  : null;
+
+/**
+ * A piece of a terminal string: either an escape sequence (zero width, never split)
+ * or a grapheme cluster (a base character plus any combining marks, ZWJ joins or
+ * variation selectors that belong to it).
+ *
+ * @typedef {{ type: 'escape', text: string, width: 0 }
+ *   | { type: 'char', text: string, width: number }} Token
+ */
+
+/**
+ * Split a string into escape sequences and grapheme clusters, with display widths.
+ *
+ * This is the one place singi decides what a terminal string is made of; the
+ * width helpers below (and higher layers such as wrapping) build on it.
+ *
+ * @param {string} str
+ * @returns {Generator<Token>}
+ *
+ * @example
+ * [...tokenize('\x1b[1mé\x1b[22m')]
+ * // [{type:'escape', text:'\x1b[1m', width:0},
+ * //  {type:'char',   text:'é',       width:1},
+ * //  {type:'escape', text:'\x1b[22m', width:0}]
+ */
+export function* tokenize(str) {
+  let pos = 0;
+  while (pos < str.length) {
+    // Escape sequence at this position?
+    if (str.charCodeAt(pos) === 0x1b) {
+      ESCAPE.lastIndex = pos;
+      const match = ESCAPE.exec(str);
+      if (match) {
+        yield { type: 'escape', text: match[0], width: 0 };
+        pos += match[0].length;
+        continue;
+      }
+    }
+
+    // Plain text up to the next ESC (or end of string)
+    let end = str.indexOf('\x1b', pos + 1);
+    if (end === -1) end = str.length;
+    const run = str.slice(pos, end);
+    if (PRINTABLE_ASCII.test(run)) {
+      for (const text of run) yield { type: 'char', text, width: 1 };
+      pos = end;
+      continue;
+    }
+    for (const text of clusters(run)) {
+      yield { type: 'char', text, width: charWidth(text) };
+    }
+    pos = end;
+  }
+}
+
+/**
+ * Split plain text (no escapes) into grapheme clusters.
+ * @private
+ * @param {string} text
+ * @returns {Iterable<string>}
+ */
+function* clusters(text) {
+  // Full segmentation is only needed for sequences that join visible characters
+  // (emoji ZWJ sequences, regional-indicator flags). Everything else clusters
+  // correctly, and much faster, by attaching zero-width code points to their base.
+  if (graphemes && NEEDS_SEGMENTER.test(text)) {
+    for (const { segment } of graphemes.segment(text)) yield segment;
+    return;
+  }
+  // Attach zero-width code points (combining marks, variation selectors) to their base
+  let current = '';
+  for (const cp of text) {
+    if (current && codePointWidth(cp.codePointAt(0) ?? 0) === 0) {
+      current += cp;
+    } else {
+      if (current) yield current;
+      current = cp;
+    }
+  }
+  if (current) yield current;
+}
+
+// ============================================================
+// Width
+// ============================================================
+
 /**
  * Get display width of a single character in columns.
  *
- * Handles surrogate pairs for emoji and characters beyond BMP.
+ * Accepts one code point or a whole grapheme cluster; a cluster is as wide as its
+ * first code point (combining marks, ZWJ joins and variation selectors add nothing).
  *
- * @param {string} chr - Single character (may be surrogate pair)
+ * @param {string} chr - Character or grapheme cluster
  * @returns {number} Width in columns (0, 1, or 2)
  */
 export function charWidth(chr) {
   if (!chr) return 0;
-
-  const code = chr.charCodeAt(0);
-
-  // Control characters (0x00-0x1f, 0x7f)
-  if (code < 0x20 || code === 0x7f) {
-    return 0;
-  }
-
-  // ASCII printable (0x20-0x7e)
-  if (code < 0x7f) {
-    return 1;
-  }
-
-  // Combining marks and zero-width characters (0x0300-0x036f, etc.)
-  if (isComposingCharacter(code)) {
-    return 0;
-  }
-
-  // High surrogate (first half of emoji/emoji beyond BMP)
-  // Calculate full code point for cache lookup
-  if (code >= 0xd800 && code <= 0xdbff && chr.length > 1) {
-    const fullCodePoint = ((code - 0xd800) * 0x400) + (chr.charCodeAt(1) - 0xdc00) + 0x10000;
-    const cachedWidth = getCachedWidth(fullCodePoint);
-    if (cachedWidth !== null) {
-      return cachedWidth;
-    }
-    // Fallback: high surrogates are almost always emoji (2 columns)
-    return 2;
-  }
-
-  // Check cache first (pre-measured characters)
-  // This fixes known problem characters like ✓ (U+2713) that render as 1-width
-  const cachedWidth = getCachedWidth(code);
-  if (cachedWidth !== null) {
-    return cachedWidth;
-  }
-
-  // Fallback to Unicode table classification
-  if (isWideCharacter(code)) {
-    return 2;
-  }
-
-  // Default to single width
-  return 1;
+  return codePointWidth(chr.codePointAt(0) ?? 0);
 }
+
+/**
+ * Width of a single code point.
+ * @private
+ * @param {number} code
+ * @returns {number}
+ */
+function codePointWidth(code) {
+  // ASCII printable (fast path)
+  if (code >= 0x20 && code < 0x7f) return 1;
+
+  // C0/C1 control characters
+  if (code < 0x20 || (code >= 0x7f && code < 0xa0)) return 0;
+
+  const known = computedWidths.get(code);
+  if (known !== undefined) return known;
+
+  let width;
+  if (isZeroWidth(code)) {
+    // Combining marks, format characters and other zero-width code points
+    width = 0;
+  } else {
+    // Pre-measured characters (known terminal quirks), then Unicode ranges
+    width = getCachedWidth(code) ?? (isWideCharacter(code) ? 2 : 1);
+  }
+  computedWidths.set(code, width);
+  return width;
+}
+
+/**
+ * Widths already worked out for non-ASCII code points (the property lookups are
+ * comparatively slow and text reuses a small set of characters).
+ * @type {Map<number, number>}
+ */
+const computedWidths = new Map();
 
 /**
  * Get total display width of a string in columns.
  *
- * Strips ANSI escape sequences and handles multi-byte UTF-8 characters and emoji.
+ * Escape sequences (SGR colours, OSC hyperlinks, kitty graphics, ...) count as zero.
  *
  * @param {string} str - String to measure
  * @returns {number} Total width in columns
@@ -201,25 +289,43 @@ export function charWidth(chr) {
  * stringWidth('\x1b[1mhello\x1b[0m')  // 5 (bold codes stripped)
  */
 export function stringWidth(str) {
-  // Strip ANSI escape sequences before measuring width
-  const cleanStr = str.replace(/\x1b\[[0-9;]*m/g, '');
+  if (PRINTABLE_ASCII.test(str)) return str.length;
+
+  // Same rules as tokenize(), summed directly (this is the hot path for layout)
   let width = 0;
+  let pos = 0;
+  while (pos < str.length) {
+    if (str.charCodeAt(pos) === 0x1b) {
+      ESCAPE.lastIndex = pos;
+      const match = ESCAPE.exec(str);
+      if (match) {
+        pos += match[0].length;
+        continue;
+      }
+    }
 
-  for (const chr of cleanStr) {
-    width += charWidth(chr);
+    let end = str.indexOf('\x1b', pos + 1);
+    if (end === -1) end = str.length;
+    const run = str.slice(pos, end);
+    if (PRINTABLE_ASCII.test(run)) {
+      width += run.length;
+    } else if (NEEDS_SEGMENTER.test(run)) {
+      for (const text of clusters(run)) width += charWidth(text);
+    } else {
+      // Zero-width code points add nothing, so clusters don't change the sum
+      for (const cp of run) width += codePointWidth(cp.codePointAt(0) ?? 0);
+    }
+    pos = end;
   }
-
   return width;
 }
 
 /**
  * Slice string to fit within max width.
  *
- * Returns substring that fits within the given column width,
- * accounting for multi-column characters and ANSI escape codes.
- *
- * Strips ANSI codes before measuring to ensure accurate width calculation,
- * then preserves them in the returned string.
+ * Returns the leading part of the string that fits within the given column width.
+ * Never splits a grapheme cluster or an escape sequence. Escape sequences after the
+ * cut are kept (so styles opened earlier are still closed).
  *
  * @param {string} str - String to slice
  * @param {number} maxWidth - Maximum width in columns
@@ -227,69 +333,26 @@ export function stringWidth(str) {
  *
  * @example
  * sliceWidth('hello', 3)    // 'hel'
- * sliceWidth('你好world', 5) // '你好wo' (你=2, 好=2, w=1)
+ * sliceWidth('你好world', 5) // '你好w' (你=2, 好=2, w=1)
  * sliceWidth('\x1b[1mhello\x1b[0m', 3) // '\x1b[1mhel\x1b[0m'
  */
 export function sliceWidth(str, maxWidth) {
-  // Extract ANSI codes and their positions
-  const ansiRegex = /\x1b\[[0-9;]*m/g;
-  const codes = [];
-  let match;
-
-  while ((match = ansiRegex.exec(str)) !== null) {
-    codes.push({ index: match.index, code: match[0], length: match[0].length });
-  }
-
-  // If no ANSI codes, use simple slicing
-  if (codes.length === 0) {
-    let width = 0;
-    let index = 0;
-
-    for (const chr of str) {
-      const chrWidth = charWidth(chr);
-      if (width + chrWidth > maxWidth) {
-        break;
-      }
-      width += chrWidth;
-      index += chr.length;
-    }
-
-    return str.slice(0, index);
-  }
-
-  // For ANSI-encoded strings, iterate through original string tracking width
   let width = 0;
   let result = '';
-  let codeIndex = 0;
-  let cutoffPos = str.length; // Track where we stop collecting content
+  let cut = false;
 
-  for (let i = 0; i < str.length; i++) {
-    // Check if we're at an ANSI code position
-    if (codeIndex < codes.length && i === codes[codeIndex].index) {
-      // Add the entire ANSI code without counting width
-      result += codes[codeIndex].code;
-      i += codes[codeIndex].length - 1; // Skip past the code
-      codeIndex++;
+  for (const token of tokenize(str)) {
+    if (token.type === 'escape') {
+      result += token.text;
       continue;
     }
-
-    // This is a regular character
-    const chr = str[i];
-    const chrWidth = charWidth(chr);
-
-    if (width + chrWidth > maxWidth) {
-      cutoffPos = i;
-      break;
+    if (cut) continue;
+    if (width + token.width > maxWidth) {
+      cut = true;
+      continue;
     }
-
-    width += chrWidth;
-    result += chr;
-  }
-
-  // Append any trailing ANSI codes that come after our cutoff
-  while (codeIndex < codes.length && codes[codeIndex].index >= cutoffPos) {
-    result += codes[codeIndex].code;
-    codeIndex++;
+    width += token.width;
+    result += token.text;
   }
 
   return result;
@@ -339,23 +402,33 @@ export function truncateWidth(str, maxWidth, suffix = '') {
 // Private helpers
 // ============================================================
 
-function isComposingCharacter(code) {
-  // Combining diacritical marks (0x0300-0x036f)
-  if (code >= 0x0300 && code <= 0x036f) return true;
+/** Nonspacing/enclosing marks and format characters (zero width in terminals). */
+const ZERO_WIDTH = /^[\p{Mn}\p{Me}\p{Cf}]$/u;
 
-  // Variation selectors (0xfe00-0xfe0f)
-  if (code >= 0xfe00 && code <= 0xfe0f) return true;
-
-  // Combining marks extended
-  if (code >= 0x1ab0 && code <= 0x1aff) return true;
-  if (code >= 0x1dc0 && code <= 0x1dff) return true;
-
-  return false;
+/**
+ * @param {number} code
+ * @returns {boolean}
+ */
+function isZeroWidth(code) {
+  // Soft hyphen is a format character but terminals draw it as one column
+  if (code === 0x00ad) return false;
+  // Hangul Jamo medial vowels and final consonants combine with the initial
+  if (code >= 0x1160 && code <= 0x11ff) return true;
+  // Emoji skin-tone modifiers attach to the preceding emoji
+  if (code >= 0x1f3fb && code <= 0x1f3ff) return true;
+  return ZERO_WIDTH.test(String.fromCodePoint(code));
 }
 
 function isWideCharacter(code) {
-  // Emoji and Symbols (0x1f000+)
-  if (code >= 0x1f000) return true;
+  // Supplementary private use areas (planes 15-16) are single width.
+  // Kitty's image placeholder U+10EEEE lives here.
+  if (code >= 0xf0000) return false;
+
+  // Emoji and pictographs (Mahjong tiles through Symbols & Pictographs Extended-A)
+  if (code >= 0x1f000 && code <= 0x1faff) return true;
+
+  // CJK Extension B onwards (Supplementary and Tertiary Ideographic Planes)
+  if (code >= 0x20000 && code <= 0x3fffd) return true;
 
   // CJK Unified Ideographs
   if (code >= 0x4e00 && code <= 0x9fff) return true;

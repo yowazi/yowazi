@@ -31,6 +31,7 @@ export {
 } from './color.js';
 
 export {
+  tokenize,
   charWidth,
   stringWidth,
   sliceWidth,
