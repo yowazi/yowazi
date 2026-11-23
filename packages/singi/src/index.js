@@ -23,6 +23,19 @@ export {
 } from './input.js';
 
 export {
+  PLACEHOLDER,
+  MAX_PLACEHOLDER_CELLS,
+  transmitImage,
+  deleteImage,
+  placeholderLines,
+  imageCells,
+  pngSize,
+  tmuxPassthrough,
+  inTmux,
+  queryCellSize,
+} from './kitty.js';
+
+export {
   ColorProfile,
   detectColorProfile,
   downsampler,
