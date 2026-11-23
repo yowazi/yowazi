@@ -213,6 +213,18 @@ Demonstrates:
 - Nested composition (joining the results of joins)
 - Color preservation through composition
 
+### 14-wrapping.js
+**Concepts:** Wrapping styled text with `wrap()`
+
+`wrap(text, width, { indent, hangingIndent, tabWidth })`:
+- Breaks at spaces, splitting words only when they don't fit on a line
+- Measures by display width (CJK, emoji, combining marks)
+- Closes styles and OSC 8 hyperlinks at each break and reopens them on the next line,
+  so every line stands alone
+- `indent` prefixes the first line, `hangingIndent` the rest (styled prefixes count by visible width)
+
+Pass a width to try others: `bun examples/14-wrapping.js 30`
+
 ---
 
 ## Learning Path
@@ -229,3 +241,4 @@ Demonstrates:
 10. **Advanced feature:** 11-transparent-colors.js (null colors for adaptive UIs)
 11. **Box model & layouts:** 12-box-model.js (padding, borders, sizing)
 12. **Advanced layouts:** 13-composition.js (joining blocks horizontally/vertically)
+13. **Text layout:** 14-wrapping.js (wrapping styled text to a width)
